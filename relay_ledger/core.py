@@ -156,6 +156,20 @@ def project(current, event):
     }
     if current is None:
         return candidate, True
+    if current["deleted"] and event["event_type"] == "upsert":
+        # Sticky tombstone: only an upsert whose non-null source_version is
+        # strictly greater than the tombstone's non-null source_version may
+        # resurrect the entity. This comparison replaces timestamp ordering
+        # for resurrection; a tombstone without a version is permanent.
+        tombstone_version = current["source_version"]
+        upsert_version = event["source_version"]
+        if (
+            tombstone_version is not None
+            and upsert_version is not None
+            and upsert_version > tombstone_version
+        ):
+            return candidate, True
+        return current, False
     incoming_key = (event["occurred_dt"], event["event_id"])
     stored_key = (datetime.fromisoformat(current["occurred_at"]), current["event_id"])
     if incoming_key > stored_key:
@@ -171,7 +185,9 @@ class Ledger:
     ``clock`` returns the current Unix time and exists for testability.
     """
 
-    def __init__(self, db_path, secret_provider=None, *, clock=time.time):
+    def __init__(
+        self, db_path, secret_provider=None, *, clock=time.time, busy_timeout_ms=5000
+    ):
         self._db_path = str(db_path)
         if callable(secret_provider):
             self._secret_provider = secret_provider
@@ -180,8 +196,15 @@ class Ledger:
         else:
             self._secret_provider = dict(secret_provider).get
         self._clock = clock
-        self._con = sqlite3.connect(self._db_path, isolation_level=None)
+        timeout_ms = max(0, int(busy_timeout_ms))
+        self._con = sqlite3.connect(
+            self._db_path, timeout=timeout_ms / 1000.0, isolation_level=None
+        )
         self._con.row_factory = sqlite3.Row
+        self._con.execute(f"PRAGMA busy_timeout = {timeout_ms}")
+        # Best effort: some filesystems cannot host WAL; SQLite then keeps
+        # the previous journal mode and concurrency relies on busy_timeout.
+        self._con.execute("PRAGMA journal_mode = WAL").fetchone()
 
     def close(self):
         self._con.close()
@@ -267,11 +290,20 @@ class Ledger:
     # -- storage ------------------------------------------------------------
 
     def _store(self, event, body) -> dict:
+        """Log the event and update the projection in one transaction.
+
+        ``BEGIN IMMEDIATE`` takes the write lock up front so the
+        existence check and insert cannot interleave with another writer.
+        If a concurrent writer still wins the unique index race, the loser
+        re-reads the winning row and classifies duplicate vs conflict by
+        fingerprint. Only that specific uniqueness violation is classified;
+        every other SQLite error propagates unchanged.
+        """
         con = self._con
         identity = (event["tenant_id"], event["source"], event["event_id"])
         fingerprint = event_fingerprint(body)
-        con.execute("BEGIN")
         try:
+            con.execute("BEGIN IMMEDIATE")
             row = con.execute(
                 "SELECT fingerprint FROM events"
                 " WHERE tenant_id = ? AND source = ? AND event_id = ?",
@@ -296,10 +328,22 @@ class Ledger:
                 applied = self._apply_projection(con, event)
                 con.execute("COMMIT")
                 return self._result("applied" if applied else "stale", identity)
+        except sqlite3.IntegrityError as exc:
+            self._rollback()
+            if not _is_event_identity_violation(exc):
+                raise
+            row = con.execute(
+                "SELECT fingerprint FROM events"
+                " WHERE tenant_id = ? AND source = ? AND event_id = ?",
+                identity,
+            ).fetchone()
+            if row is None:
+                raise
         except BaseException:
             self._rollback()
             raise
-        self._rollback()
+        else:
+            self._rollback()
         return self._classify_existing(row["fingerprint"], fingerprint, identity)
 
     def _rollback(self):
@@ -336,24 +380,109 @@ class Ledger:
         current = None if row is None else _state_from_row(row)
         state, applied = project(current, event)
         if applied:
-            con.execute(
-                "INSERT INTO projections (tenant_id, source, entity_id, deleted,"
-                " data, occurred_at, event_id, source_version)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-                " ON CONFLICT (tenant_id, source, entity_id) DO UPDATE SET"
-                " deleted = excluded.deleted, data = excluded.data,"
-                " occurred_at = excluded.occurred_at, event_id = excluded.event_id,"
-                " source_version = excluded.source_version",
-                (
-                    *key,
-                    1 if state["deleted"] else 0,
-                    None if state["data"] is None else canonical_json(state["data"]),
-                    state["occurred_at"],
-                    state["event_id"],
-                    state["source_version"],
-                ),
-            )
+            self._write_projection(con, key, state)
         return applied
+
+    @staticmethod
+    def _write_projection(con, key, state):
+        con.execute(
+            "INSERT INTO projections (tenant_id, source, entity_id, deleted,"
+            " data, occurred_at, event_id, source_version)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT (tenant_id, source, entity_id) DO UPDATE SET"
+            " deleted = excluded.deleted, data = excluded.data,"
+            " occurred_at = excluded.occurred_at, event_id = excluded.event_id,"
+            " source_version = excluded.source_version",
+            (
+                *key,
+                1 if state["deleted"] else 0,
+                None if state["data"] is None else canonical_json(state["data"]),
+                state["occurred_at"],
+                state["event_id"],
+                state["source_version"],
+            ),
+        )
+
+    # -- reconciliation -----------------------------------------------------
+
+    def reconcile(self, tenant_id=None, repair=False):
+        """Replay the immutable log and compare against stored projections.
+
+        Replay folds events in log insertion order through the same
+        ``project`` function ingest uses, so expected state cannot drift
+        from live behavior. Returns one item per divergent projection,
+        sorted by ``(tenant_id, source, entity_id)``, each carrying the
+        identity, ``stored``, ``expected``, and ``reason`` (``missing``,
+        ``drift``, or ``orphan``). With ``repair=True`` the reported
+        projections — and only those — are fixed in a single transaction.
+        """
+        con = self._con
+        if not repair:
+            return self._reconcile_report(con, tenant_id)
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            report = self._reconcile_report(con, tenant_id)
+            for item in report:
+                key = (item["tenant_id"], item["source"], item["entity_id"])
+                if item["expected"] is None:
+                    con.execute(
+                        "DELETE FROM projections"
+                        " WHERE tenant_id = ? AND source = ? AND entity_id = ?",
+                        key,
+                    )
+                else:
+                    self._write_projection(con, key, item["expected"])
+            con.execute("COMMIT")
+        except BaseException:
+            self._rollback()
+            raise
+        return report
+
+    def _reconcile_report(self, con, tenant_id):
+        where, params = "", ()
+        if tenant_id is not None:
+            where, params = " WHERE tenant_id = ?", (tenant_id,)
+        expected = {}
+        for row in con.execute(
+            "SELECT body FROM events" + where + " ORDER BY seq", params
+        ):
+            event = _validate_event(json.loads(row["body"]))
+            key = (event["tenant_id"], event["source"], event["entity_id"])
+            state, applied = project(expected.get(key), event)
+            if applied:
+                expected[key] = state
+        stored = {}
+        for row in con.execute(
+            "SELECT tenant_id, source, entity_id, deleted, data, occurred_at,"
+            " event_id, source_version FROM projections" + where,
+            params,
+        ):
+            stored[(row["tenant_id"], row["source"], row["entity_id"])] = (
+                _state_from_row(row)
+            )
+        report = []
+        for key in sorted(set(expected) | set(stored)):
+            expected_state = expected.get(key)
+            stored_state = stored.get(key)
+            if expected_state == stored_state:
+                continue
+            if stored_state is None:
+                reason = "missing"
+            elif expected_state is None:
+                reason = "orphan"
+            else:
+                reason = "drift"
+            report.append(
+                {
+                    "tenant_id": key[0],
+                    "source": key[1],
+                    "entity_id": key[2],
+                    "stored": stored_state,
+                    "expected": expected_state,
+                    "reason": reason,
+                }
+            )
+        return report
 
     # -- read helpers -------------------------------------------------------
 
@@ -380,6 +509,10 @@ class Ledger:
                 "SELECT COUNT(*) AS n FROM events WHERE tenant_id = ?", (tenant_id,)
             ).fetchone()
         return row["n"]
+
+
+def _is_event_identity_violation(exc: sqlite3.IntegrityError) -> bool:
+    return "UNIQUE constraint failed: events." in str(exc)
 
 
 def _state_from_row(row) -> dict:
